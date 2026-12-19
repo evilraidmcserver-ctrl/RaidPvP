@@ -21,6 +21,8 @@ combat-time: "&c你還在戰鬥中：&f%time% 秒。"
 not-in-combat: "&a你目前不在戰鬥中。"
 combat-log-broadcast: "&8[&4⚔&8] &f%player% &c戰鬥中登出"
 command-blocked: "&8[&4✖&8] &c戰鬥中不能使用這個指令。"
+back-blocked: "&8[&4✖&8] &c你被玩家擊殺，無法使用 /back 回到死亡地點。"
+dback-blocked: "&8[&4✖&8] &c你被玩家擊殺，無法使用 /dback 回到死亡地點。"
 teleport-blocked: "&8[&4✖&8] &c戰鬥中禁止傳送。"
 pearl-blocked: "&8[&4✖&8] &c戰鬥中禁止使用終界珍珠。"
 firework-blocked: "&8[&4✖&8] &c戰鬥中禁止使用煙火。"
@@ -59,6 +61,7 @@ on-attack-newbie: "&e%player% &f目前有新手保護。"
 npc-unavailable: "&eCitizens 未安裝，戰鬥登出已改為直接死亡處理。"
 npc-returned: "&a你戰鬥登出時留下的物品與經驗已歸還。"
 npc-killed: "&c你在戰鬥登出期間被擊殺了。"
+# 戰鬥登出 NPC 被打死時顯示原版死亡訊息（帶武器名），主人上線結算死亡不再重複跳
 npc-login-blocked: "&c你目前仍有戰鬥登出 NPC 存在。\n&e請等 NPC 被擊殺或自然消失後再登入。"
 
 # ---- /raidpvp 管理指令 ----
