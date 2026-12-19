@@ -136,13 +136,26 @@ public final class CombatListener implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPvPDamage(EntityDamageByEntityEvent event) {
         if (!(event.getEntity() instanceof Player victim)) return;
-        if (npcService.isCombatNpc(victim) || npcService.isCombatNpc(event.getDamager())) return;
+        if (npcService.isCombatNpc(event.getDamager())) return;
 
         Player attacker = resolveAttacker(event.getDamager());
         if (attacker == null && event.getDamageSource().getCausingEntity() instanceof Player causing) {
             attacker = causing; // end crystals, TNT cannons and other indirect sources
         }
-        if (attacker == null) return;
+        if (attacker == null || npcService.isCombatNpc(attacker)) return;
+
+        // Hitting a combat-logout NPC is PvP against its (offline) owner: the attacker enters combat.
+        if (npcService.isCombatNpc(victim)) {
+            if (!config.isPvPWorld(victim.getWorld())) return;
+            if (attacker.hasPermission("raidpvp.bypass.combat")) return;
+            if (!combat.getPvpEnabled(attacker)) return;
+            java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(victim);
+            if (owner != null && !owner.getKey().equals(attacker.getUniqueId())
+                    && !isHarmlessProjectile(event.getDamager())) {
+                combat.tagAgainst(attacker, owner.getKey(), owner.getValue());
+            }
+            return;
+        }
 
         Verdict verdict = evaluate(attacker, victim, true);
         if (verdict == Verdict.DENY) {

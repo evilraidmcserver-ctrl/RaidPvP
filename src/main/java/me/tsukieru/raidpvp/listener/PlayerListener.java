@@ -15,6 +15,9 @@ import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import io.papermc.paper.event.entity.EntityKnockbackEvent;
 import org.bukkit.event.player.PlayerVelocityEvent;
+import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.util.Vector;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerKickEvent;
@@ -51,6 +54,47 @@ public final class PlayerListener implements Listener {
         if (npcService.isCombatNpc(event.getPlayer())) event.setCancelled(true);
     }
 
+    /** Belt and braces: a combat-logout NPC must not change position at all (rotation still allowed). */
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onNpcMove(PlayerMoveEvent event) {
+        if (!npcService.isCombatNpc(event.getPlayer())) return;
+        if (event.getFrom().getX() == event.getTo().getX()
+                && event.getFrom().getY() == event.getTo().getY()
+                && event.getFrom().getZ() == event.getTo().getZ()) return;
+        org.bukkit.Location locked = event.getFrom().clone();
+        locked.setYaw(event.getTo().getYaw());
+        locked.setPitch(event.getTo().getPitch());
+        event.setTo(locked);
+        event.getPlayer().setVelocity(new Vector(0, 0, 0));
+    }
+
+    /**
+     * Damage must not push the NPC. Knockback velocity is applied after the
+     * damage event, so re-pin immediately (same tick) and again next tick on
+     * the entity scheduler, on top of the per-tick pin task. Covers
+     * EntityDamageByEntityEvent too (it is a subclass).
+     */
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onNpcDamage(EntityDamageEvent event) {
+        org.bukkit.entity.Entity entity = event.getEntity();
+        if (!npcService.isCombatNpc(entity)) return;
+        npcService.rePin(entity);
+        entity.getScheduler().runDelayed(plugin, task -> npcService.rePin(entity), null, 1L);
+        // Citizens NPCs do not always fire Entity/PlayerDeathEvent. If this hit is lethal,
+        // check next tick and run the NPC-death cleanup ourselves (idempotent).
+        if (entity instanceof org.bukkit.entity.LivingEntity living
+                && event.getFinalDamage() >= living.getHealth() + living.getAbsorptionAmount()) {
+            org.bukkit.entity.Entity killer = event instanceof org.bukkit.event.entity.EntityDamageByEntityEvent byEntity
+                    ? byEntity.getDamager() : null;
+            entity.getScheduler().runDelayed(plugin, task -> {
+                if (entity.isDead() || !entity.isValid()
+                        || (entity instanceof org.bukkit.entity.LivingEntity l && l.getHealth() <= 0.0D)) {
+                    npcService.handleNpcKilled(entity, killer);
+                }
+            }, null, 1L);
+        }
+    }
+
     @EventHandler(priority = EventPriority.LOWEST)
     public void onPreLogin(AsyncPlayerPreLoginEvent event) {
         if (config.blockLoginWhileNpc() && npcService.hasActiveNpc(event.getUniqueId())) {
@@ -59,7 +103,7 @@ public final class PlayerListener implements Listener {
         }
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         exemptQuits.remove(player.getUniqueId());
@@ -88,12 +132,21 @@ public final class PlayerListener implements Listener {
         Player dying = event.getEntity();
         if (npcService.isCombatNpc(dying)) {
             npcService.handleNpcDeath(event);
-        } else if (npcService.consumeKeepOnDeath(dying.getUniqueId())) {
-            // Died on login because the combat-logout NPC was killed: keep whatever the NPC did not drop.
-            event.setKeepInventory(true);
-            event.getDrops().clear();
-            event.setKeepLevel(true);
-            event.setDroppedExp(0);
+        } else {
+            boolean keep = npcService.consumeKeepOnDeath(dying.getUniqueId());
+            boolean settlement = npcService.consumeSettlementDeath(dying.getUniqueId());
+            if (settlement) {
+                // Died on login because the combat-logout NPC was killed: the kill was
+                // already broadcast when the NPC died, so no second death message here.
+                event.deathMessage(null);
+            }
+            if (keep) {
+                // Keep whatever the NPC did not drop.
+                event.setKeepInventory(true);
+                event.getDrops().clear();
+                event.setKeepLevel(true);
+                event.setDroppedExp(0);
+            }
         }
     }
 
@@ -119,6 +172,7 @@ public final class PlayerListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onRespawn(PlayerRespawnEvent event) {
+        combat.clearCombatOnDeath(event.getPlayer());
         combat.startRespawnProtection(event.getPlayer());
         combat.applyPendingRestore(event.getPlayer());
     }
