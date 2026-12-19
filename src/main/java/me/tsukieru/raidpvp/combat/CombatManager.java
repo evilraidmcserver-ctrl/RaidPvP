@@ -317,13 +317,19 @@ public final class CombatManager {
         tag(player, opponent.getUniqueId(), opponent.getName(), config.combatDurationNanos());
     }
 
+    /** Tags a player whose opponent is not an online player (e.g. a combat-logout NPC's owner). */
+    public void tagAgainst(Player player, java.util.UUID opponentId, String opponentName) {
+        if (!config.combatEnabled()) return;
+        tag(player, opponentId, opponentName, config.combatDurationNanos());
+    }
+
     public void forceTag(Player player, String opponentName, long durationSeconds) {
         tag(player, new UUID(0L, 0L), opponentName, Math.max(1L, durationSeconds) * 1_000_000_000L);
     }
 
     private void tag(Player player, UUID opponentId, String opponentName, long durationNanos) {
         player.getScheduler().run(plugin, task -> {
-            if (!player.isOnline() || !config.combatEnabled()) return;
+            if (!player.isOnline() || player.isDead() || !config.combatEnabled()) return;
 
             long now = System.nanoTime();
             boolean[] created = {false};
