@@ -8,6 +8,7 @@ import me.tsukieru.raidpvp.command.PvPCommand;
 import me.tsukieru.raidpvp.command.PvPTagCommand;
 import me.tsukieru.raidpvp.command.RaidPvPCommand;
 import me.tsukieru.raidpvp.config.PluginConfig;
+import me.tsukieru.raidpvp.listener.BackBlockListener;
 import me.tsukieru.raidpvp.listener.CombatListener;
 import me.tsukieru.raidpvp.listener.PlayerListener;
 import me.tsukieru.raidpvp.npc.CombatNpcService;
@@ -33,6 +34,7 @@ public final class RaidPvPPlugin extends JavaPlugin {
 
         getServer().getPluginManager().registerEvents(new CombatListener(this, combatManager, pluginConfig), this);
         getServer().getPluginManager().registerEvents(new PlayerListener(this, combatManager, combatNpcService, pluginConfig), this);
+        getServer().getPluginManager().registerEvents(new BackBlockListener(this, pluginConfig, combatNpcService), this);
 
         PluginCommand raidPvP = requireCommand("raidpvp");
         RaidPvPCommand raidPvPCommand = new RaidPvPCommand(this, combatManager, combatNpcService, pluginConfig);
