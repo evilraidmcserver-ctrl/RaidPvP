@@ -77,6 +77,11 @@ public final class PlayerListener implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onNpcDamage(EntityDamageEvent event) {
         org.bukkit.entity.Entity entity = event.getEntity();
+        if (npcService.isTombstonedNpc(entity)) {
+            // Already settled and stripped orphan: no damage, no death, no drops, ever.
+            event.setCancelled(true);
+            return;
+        }
         if (!npcService.isCombatNpc(entity)) return;
         npcService.rePin(entity);
         entity.getScheduler().runDelayed(plugin, task -> npcService.rePin(entity), null, 1L);
@@ -117,9 +122,20 @@ public final class PlayerListener implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPickup(EntityPickupItemEvent event) {
         if (!(event.getEntity() instanceof Player player)) return;
+        // A combat NPC's inventory is settled from its actual contents: it must never gain items.
+        if (npcService.isCombatNpc(player)) {
+            event.setCancelled(true);
+            return;
+        }
         if (combat.isNewbie(player.getUniqueId()) && config.newbieBlockPickup() && !player.hasPermission("raidpvp.bypass.newbie")) {
             event.setCancelled(true);
         }
+    }
+
+    /** A combat NPC must never gain experience either; pending exp is settled as recorded. */
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onNpcExpChange(org.bukkit.event.player.PlayerExpChangeEvent event) {
+        if (npcService.isCombatNpc(event.getPlayer())) event.setAmount(0);
     }
 
     /**
@@ -155,6 +171,10 @@ public final class PlayerListener implements Listener {
         Player victim = event.getEntity();
         if (victim.hasMetadata("NPC")) return; // Citizens NPC (combat-logout NPC), not a real player
 
+        // MONITOR + not cancelled: the settlement death really happened. Only now is the
+        // killed flag cleared (BackBlockListener's MONITOR handler runs after this one and
+        // can still consume the settlement-kill flag from the retained attempt record).
+        npcService.confirmSettlementDeath(victim);
         combat.clearCombatOnDeath(victim);
         // A combat logout is not a kill and must never feed the anti kill-abuse counter.
         if (combat.isLogoutDeath(victim.getUniqueId())) return;
@@ -172,6 +192,7 @@ public final class PlayerListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onRespawn(PlayerRespawnEvent event) {
+        npcService.handleRespawn(event.getPlayer()); // escrowed kept totems from settlement death
         combat.clearCombatOnDeath(event.getPlayer());
         combat.startRespawnProtection(event.getPlayer());
         combat.applyPendingRestore(event.getPlayer());
@@ -200,6 +221,9 @@ public final class PlayerListener implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
+        // Escrowed settlement totems go back to pending; an unconfirmed settlement death
+        // stays owed and is retried on the next login.
+        npcService.handleSettlementQuit(player);
         combat.handleQuit(player);
 
         if (!combat.isInCombat(player)) {

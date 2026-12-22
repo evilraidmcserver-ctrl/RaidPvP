@@ -46,6 +46,27 @@ public interface CombatNpcService {
     /** True once if this death is a login settlement for a player-killed NPC (counts as a player kill for back blocking). */
     default boolean consumeSettlementKill(java.util.UUID playerId) { return false; }
 
+    /**
+     * True if this entity is a combat-logout NPC orphan whose destruction could not be confirmed
+     * (or a stamped orphan with no record): it must not deal/take damage, resurrect, or drop items.
+     */
+    default boolean isTombstonedNpc(Entity entity) { return false; }
+
+    /** True while a login-settlement death attempt for this player is in flight and unexpired. */
+    default boolean isSettlementPending(java.util.UUID playerId) { return false; }
+
+    /**
+     * The settlement death event actually happened (MONITOR, not cancelled). Only now may the
+     * killed flag be cleared; escrowed totems are dropped or held for respawn.
+     */
+    default void confirmSettlementDeath(Player player) { }
+
+    /** Hands back anything escrowed for a confirmed settlement death (e.g. kept totems). */
+    default void handleRespawn(Player player) { }
+
+    /** Parks escrowed settlement items and ends the attempt; an unconfirmed death stays owed. */
+    default void handleSettlementQuit(Player player) { }
+
     void shutdown();
 
     static CombatNpcService create(Plugin plugin, me.tsukieru.raidpvp.config.PluginConfig config) {

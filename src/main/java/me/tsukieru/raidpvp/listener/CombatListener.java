@@ -94,6 +94,12 @@ public final class CombatListener implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onDamage(EntityDamageEvent event) {
         if (!(event.getEntity() instanceof Player victim)) return;
+        // A tombstoned orphan (destroy unconfirmed, already settled and stripped) takes no damage
+        // at all, so it can never be killed for drops or a second settlement.
+        if (npcService.isTombstonedNpc(victim)) {
+            event.setCancelled(true);
+            return;
+        }
         if (!config.isPvPWorld(victim.getWorld())) return;
         if (combat.isRespawnProtected(victim.getUniqueId())) {
             event.setCancelled(true);
@@ -133,26 +139,70 @@ public final class CombatListener implements Listener {
         return Verdict.ALLOW;
     }
 
+    /**
+     * Whether {@code attacker} may hurt a combat-logout NPC. The NPC stands in for its offline
+     * owner, so the same rules as PvP apply on the attacker's side: PvP-off and newbie attackers
+     * are denied (damage cancelled, not just untagged — otherwise they could kill the NPC with
+     * zero risk). The owner's side needs no check: they were combat-tagged at logout, which is
+     * only possible with PvP on and without newbie protection, and neither can change offline.
+     * DENY = cancel the damage, IGNORE = let it through untagged (disabled world / bypass),
+     * ALLOW = damage plus combat tag against the owner.
+     */
+    private Verdict evaluateAgainstNpc(Player attacker, Player npcVictim, boolean notify) {
+        if (npcService.isTombstonedNpc(npcVictim)) return Verdict.DENY;
+        java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(npcVictim);
+        if (owner != null && owner.getKey().equals(attacker.getUniqueId())) return Verdict.DENY;
+        if (!config.isPvPWorld(attacker.getWorld()) || !config.isPvPWorld(npcVictim.getWorld())) return Verdict.IGNORE;
+        if (attacker.hasPermission("raidpvp.bypass.combat")) return Verdict.IGNORE;
+        if (!combat.getPvpEnabled(attacker)) {
+            if (notify) {
+                combat.send(attacker, config.message("pvp-off-attack",
+                        "&8[&7⚔&8] &e你的 PvP 已關閉，無法攻擊戰鬥登出 NPC。"));
+            }
+            return Verdict.DENY;
+        }
+        if (config.newbieProtectFromPvp() && combat.isNewbie(attacker.getUniqueId())) {
+            if (notify) combat.send(attacker, config.newbieProtectedMessage());
+            return Verdict.DENY;
+        }
+        return Verdict.ALLOW;
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPvPDamage(EntityDamageByEntityEvent event) {
         if (!(event.getEntity() instanceof Player victim)) return;
+        if (npcService.isTombstonedNpc(event.getDamager())) {
+            event.setCancelled(true);
+            return;
+        }
         if (npcService.isCombatNpc(event.getDamager())) return;
 
         Player attacker = resolveAttacker(event.getDamager());
         if (attacker == null && event.getDamageSource().getCausingEntity() instanceof Player causing) {
             attacker = causing; // end crystals, TNT cannons and other indirect sources
         }
-        if (attacker == null || npcService.isCombatNpc(attacker)) return;
+        if (attacker != null && npcService.isTombstonedNpc(attacker)) {
+            event.setCancelled(true);
+            return;
+        }
+        if (attacker == null || npcService.isCombatNpc(attacker)) {
+            // No player attacker: environmental/indirect damage to a tombstone is still blocked
+            // (onDamage covers the generic case; this keeps the by-entity path explicit).
+            if (npcService.isTombstonedNpc(victim)) event.setCancelled(true);
+            return;
+        }
 
-        // Hitting a combat-logout NPC is PvP against its (offline) owner: the attacker enters combat.
+        // Hitting a combat-logout NPC is PvP against its (offline) owner: the attacker enters combat,
+        // and PvP-off / newbie attackers cannot hurt it at all.
         if (npcService.isCombatNpc(victim)) {
-            if (!config.isPvPWorld(victim.getWorld())) return;
-            if (attacker.hasPermission("raidpvp.bypass.combat")) return;
-            if (!combat.getPvpEnabled(attacker)) return;
-            java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(victim);
-            if (owner != null && !owner.getKey().equals(attacker.getUniqueId())
-                    && !isHarmlessProjectile(event.getDamager())) {
-                combat.tagAgainst(attacker, owner.getKey(), owner.getValue());
+            Verdict verdict = evaluateAgainstNpc(attacker, victim, true);
+            if (verdict == Verdict.DENY) {
+                event.setCancelled(true);
+                return;
+            }
+            if (verdict == Verdict.ALLOW && !isHarmlessProjectile(event.getDamager())) {
+                java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(victim);
+                if (owner != null) combat.tagAgainst(attacker, owner.getKey(), owner.getValue());
             }
             return;
         }
@@ -172,10 +222,34 @@ public final class CombatListener implements Listener {
     public void onPotionSplash(PotionSplashEvent event) {
         ThrownPotion potion = event.getPotion();
         if (!(potion.getShooter() instanceof Player thrower)) return;
-        if (!isHarmful(potion.getEffects())) return;
+        if (npcService.isCombatNpc(thrower)) {
+            for (LivingEntity affected : new ArrayList<>(event.getAffectedEntities())) {
+                event.setIntensity(affected, 0.0D);
+            }
+            return;
+        }
+        if (!isHarmful(potion.getEffects())) {
+            // Even a "harmless" splash must not touch a tombstoned orphan.
+            for (LivingEntity affected : new ArrayList<>(event.getAffectedEntities())) {
+                if (npcService.isTombstonedNpc(affected)) event.setIntensity(affected, 0.0D);
+            }
+            return;
+        }
 
         for (LivingEntity affected : new ArrayList<>(event.getAffectedEntities())) {
-            if (!(affected instanceof Player victim) || npcService.isCombatNpc(victim)) continue;
+            if (!(affected instanceof Player victim)) continue;
+            if (npcService.isCombatNpc(victim)) {
+                // Splashing a combat-logout NPC is PvP against its owner: PvP-off / newbie
+                // throwers get zero intensity instead of a risk-free kill.
+                Verdict npcVerdict = evaluateAgainstNpc(thrower, victim, true);
+                if (npcVerdict == Verdict.DENY) {
+                    event.setIntensity(victim, 0.0D);
+                } else if (npcVerdict == Verdict.ALLOW) {
+                    java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(victim);
+                    if (owner != null) combat.tagAgainst(thrower, owner.getKey(), owner.getValue());
+                }
+                continue;
+            }
             Verdict verdict = evaluate(thrower, victim, true);
             if (verdict == Verdict.DENY) {
                 event.setIntensity(victim, 0.0D);
@@ -189,15 +263,35 @@ public final class CombatListener implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onCloudApply(AreaEffectCloudApplyEvent event) {
         AreaEffectCloud cloud = event.getEntity();
-        if (!(cloud.getSource() instanceof Player thrower)) return;
+        if (!(cloud.getSource() instanceof Player thrower)) {
+            event.getAffectedEntities().removeIf(affected -> npcService.isTombstonedNpc(affected));
+            return;
+        }
+        if (npcService.isCombatNpc(thrower)) {
+            event.getAffectedEntities().clear();
+            return;
+        }
 
         List<PotionEffect> effects = new ArrayList<>(cloud.getCustomEffects());
         PotionType base = cloud.getBasePotionType();
         if (base != null) effects.addAll(base.getPotionEffects());
-        if (!isHarmful(effects)) return;
+        if (!isHarmful(effects)) {
+            event.getAffectedEntities().removeIf(affected -> npcService.isTombstonedNpc(affected));
+            return;
+        }
 
         for (LivingEntity affected : new ArrayList<>(event.getAffectedEntities())) {
-            if (!(affected instanceof Player victim) || npcService.isCombatNpc(victim)) continue;
+            if (!(affected instanceof Player victim)) continue;
+            if (npcService.isCombatNpc(victim)) {
+                Verdict npcVerdict = evaluateAgainstNpc(thrower, victim, false);
+                if (npcVerdict == Verdict.DENY) {
+                    event.getAffectedEntities().remove(victim);
+                } else if (npcVerdict == Verdict.ALLOW) {
+                    java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(victim);
+                    if (owner != null) combat.tagAgainst(thrower, owner.getKey(), owner.getValue());
+                }
+                continue;
+            }
             Verdict verdict = evaluate(thrower, victim, false); // clouds tick repeatedly: no chat spam
             if (verdict == Verdict.DENY) {
                 event.getAffectedEntities().remove(victim);
@@ -382,9 +476,19 @@ public final class CombatListener implements Listener {
         combat.send(player, config.message("container-blocked", "&c戰鬥中不能開啟容器。"));
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    /**
+     * Totems never save a combat-logout NPC (its inventory is settled from actual remaining
+     * contents, and a resurrect would refund the totem), a tombstoned orphan, or an owner in
+     * the middle of a login-settlement death. Not ignoreCancelled: this must win over any
+     * other plugin un-cancelling resurrection.
+     */
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onResurrect(EntityResurrectEvent event) {
         if (!(event.getEntity() instanceof Player player)) return;
+        if (npcService.isCombatNpc(player) || npcService.isSettlementPending(player.getUniqueId())) {
+            event.setCancelled(true);
+            return;
+        }
         if (combat.isInCombat(player) && config.preventTotem() && !player.hasPermission("raidpvp.bypass.item")) {
             event.setCancelled(true);
             combat.send(player, config.message("totem-blocked", "&c戰鬥中禁止使用不死圖騰。"));

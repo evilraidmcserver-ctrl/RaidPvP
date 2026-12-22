@@ -75,9 +75,9 @@ public final class BackBlockListener implements Listener {
                 new LastAttack(attacker.getName(), System.currentTimeMillis()));
     }
 
-    // ignoreCancelled=false on purpose: another plugin cancelling the death
-    // event must not silently skip the block (diagnostic build).
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
+    // ignoreCancelled=true: a cancelled death event means the player did not die, so it must
+    // neither block /back nor consume the login-settlement kill flag.
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDeath(PlayerDeathEvent event) {
         Player victim = event.getEntity();
         if (victim.hasMetadata("NPC")) return; // Citizens NPC, not a real player

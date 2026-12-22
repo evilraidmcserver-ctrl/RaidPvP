@@ -43,6 +43,7 @@ pvp-toggle-disabled: "&cPvP 切換功能目前已關閉。"
 pvp-usage: "&e用法：/pvp [on|off]"
 pvp-cooldown: "&c請等待 &f%time% &c秒後再切換 PvP。"
 pvp-status: "&7PvP 狀態：%status%"
+pvp-off-attack: "&8[&7⚔&8] &e你的 PvP 已關閉，無法攻擊戰鬥登出 NPC。"
 status-enabled: "&a開啟"
 status-disabled: "&c關閉"
 
