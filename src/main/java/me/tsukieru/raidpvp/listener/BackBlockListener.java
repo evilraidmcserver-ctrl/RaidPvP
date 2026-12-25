@@ -1,15 +1,16 @@
 package me.tsukieru.raidpvp.listener;
 
+import me.tsukieru.raidpvp.combat.IndirectAttribution;
 import me.tsukieru.raidpvp.config.PluginConfig;
 import me.tsukieru.raidpvp.npc.CombatNpcService;
 import me.tsukieru.raidpvp.util.Text;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
-import org.bukkit.entity.Projectile;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
@@ -42,6 +43,7 @@ public final class BackBlockListener implements Listener {
     private final Plugin plugin;
     private final PluginConfig config;
     private final CombatNpcService npcService;
+    private final IndirectAttribution attribution;
     /** Last player who damaged each victim (fallback when getKiller() is null). */
     private final Map<UUID, LastAttack> lastAttacker = new ConcurrentHashMap<>();
     private final Set<UUID> noBack = ConcurrentHashMap.newKeySet();
@@ -52,10 +54,12 @@ public final class BackBlockListener implements Listener {
     /** Until when teleports (respawn / join) must not clear the /back block. */
     private final Map<UUID, Long> teleportGuardUntil = new ConcurrentHashMap<>();
 
-    public BackBlockListener(Plugin plugin, PluginConfig config, CombatNpcService npcService) {
+    public BackBlockListener(Plugin plugin, PluginConfig config, CombatNpcService npcService,
+                             IndirectAttribution attribution) {
         this.plugin = plugin;
         this.config = config;
         this.npcService = npcService;
+        this.attribution = attribution;
     }
 
     private record LastAttack(String attackerName, long atMillis) { }
@@ -63,16 +67,31 @@ public final class BackBlockListener implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDamage(EntityDamageByEntityEvent event) {
         if (!(event.getEntity() instanceof Player victim) || victim.hasMetadata("NPC")) return;
-        Player attacker = null;
-        if (event.getDamager() instanceof Player damager) {
-            attacker = damager;
-        } else if (event.getDamager() instanceof Projectile projectile
-                && projectile.getShooter() instanceof Player shooter) {
-            attacker = shooter;
+        // Same attribution as combat tagging: wolves, dispenser projectiles and
+        // other indirect damage count as a player attack for /back purposes.
+        IndirectAttribution.Attacker attacker = attribution.resolveDamager(event.getDamager());
+        if (attacker == null) {
+            attacker = attribution.resolveDamager(event.getDamageSource().getCausingEntity());
         }
-        if (attacker == null || attacker == victim || attacker.hasMetadata("NPC")) return;
+        if (attacker == null || attacker.id().equals(victim.getUniqueId())) return;
+        if (attacker.online() != null && attacker.online().hasMetadata("NPC")) return;
         lastAttacker.put(victim.getUniqueId(),
-                new LastAttack(attacker.getName(), System.currentTimeMillis()));
+                new LastAttack(attacker.name(), System.currentTimeMillis()));
+    }
+
+    /** Tracked lava / burning kills count as player kills too. MONITOR: denied damage never records. */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onLavaDamage(EntityDamageEvent event) {
+        if (event instanceof EntityDamageByEntityEvent) return;
+        EntityDamageEvent.DamageCause cause = event.getCause();
+        if (cause != EntityDamageEvent.DamageCause.LAVA
+                && cause != EntityDamageEvent.DamageCause.FIRE
+                && cause != EntityDamageEvent.DamageCause.FIRE_TICK) return;
+        if (!(event.getEntity() instanceof Player victim) || victim.hasMetadata("NPC")) return;
+        IndirectAttribution.Attacker attacker = attribution.lavaAttacker(victim);
+        if (attacker == null || attacker.id().equals(victim.getUniqueId())) return;
+        lastAttacker.put(victim.getUniqueId(),
+                new LastAttack(attacker.name(), System.currentTimeMillis()));
     }
 
     // ignoreCancelled=true: a cancelled death event means the player did not die, so it must
@@ -132,6 +151,8 @@ public final class BackBlockListener implements Listener {
     public void onTeleport(PlayerTeleportEvent event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
+        // Safe-zone eject is not a /back; never block it or clear flags for it.
+        if (WorldGuardBorderListener.isEjecting(uuid)) return;
         boolean flagged = noBack.contains(uuid) || noDback.contains(uuid);
         Location death = deathLocation.get(uuid);
         Location to = event.getTo();

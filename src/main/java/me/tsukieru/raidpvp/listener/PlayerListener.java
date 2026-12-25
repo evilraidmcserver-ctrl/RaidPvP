@@ -113,10 +113,18 @@ public final class PlayerListener implements Listener {
         Player player = event.getPlayer();
         exemptQuits.remove(player.getUniqueId());
         npcService.handleJoin(player);       // returns items held for an expired / removed combat-logout NPC
+        // Relog guard: their NPC was attacked before they reconnected, so they go
+        // straight back into combat synchronously. Logging out again inside the
+        // guard window is a combat logout (fresh NPC, current inventory/health
+        // settled as usual) — reconnecting cannot wash the fight. Applied before
+        // applyPendingRestore so a delayed flight/game-mode restore cannot undo it.
+        CombatNpcService.RelogGuard guard = npcService.consumeRelogGuard(player.getUniqueId());
+        boolean guarded = guard != null
+                && combat.applyRelogGuard(player, guard.attackerId(), guard.attackerName());
         combat.applyPendingRestore(player);  // flight / game mode that could not be restored on death or logout
         if (!player.hasPlayedBefore()) combat.startNewbie(player);
         else combat.restoreNewbie(player);
-        if (combat.isInCombat(player)) combat.endCombat(player.getUniqueId(), false);
+        if (!guarded && combat.isInCombat(player)) combat.endCombat(player.getUniqueId(), false);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)

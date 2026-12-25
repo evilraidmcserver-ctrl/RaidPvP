@@ -21,19 +21,26 @@ RaidPvP is a standalone combat-management plugin designed for raiding / faction-
 
 ### Combat restrictions
 - Command blacklist or whitelist (`/minecraft:tp`-style namespaced commands are matched too).
-- Teleport blocking (pearl, chorus fruit, commands, plugin teleports; portals are not affected).
-- Ender Pearl / Chorus Fruit blocking.
+- Teleport blocking (commands, plugin teleports; portals are not affected).
+- Ender Pearl / Chorus Fruit blocking (off by default; allowing the item also allows its teleport).
 - Spectator / Creative switching control.
 - Flight disabling.
-- Invisibility disabling.
+- Invisibility disabling (off by default).
 - Optional block place / break blocking.
 - Optional container opening blocking.
 - Optional interaction blocking by material.
 - Optional Totem blocking.
 - Per-item vanilla cooldowns while in combat (right click only).
-- `blocked-items` also blocks using the block itself (ender chest, respawn anchor).
+- `blocked-items` also blocks using the block itself (respawn anchor by default; ender chest is allowed).
 - Splash / lingering potions, TNT and end crystals fired by players follow the same PvP rules
   (`/pvp off`, newbie protection) and tag combat.
+- Indirect damage is attributed to the player behind it and follows the same rules:
+  tamed wolves (any tamed animal) -> owner; dispenser projectiles -> the player who
+  placed the dispenser (stamped in its PDC; dispensers placed before this tracking,
+  world-generated or WorldEdit-placed ones cannot be attributed); placed lava and its
+  flow -> placer for `combat.indirect-attribution.lava-seconds` (default 300, natural
+  lava is not attributed). An offline attacker cannot be tagged, but the victim is
+  tagged against them. Dispenser TNT is not attributed (no source entity).
 
 ### Combat logging
 - `KILL`: combat logout directly kills the player.
@@ -43,6 +50,12 @@ RaidPvP is a standalone combat-management plugin designed for raiding / faction-
   - NPC killed with drop disabled, NPC expired, server restart or crash: the owner gets everything back on the next login.
 - The owner may log in at any time and takes the NPC's place (NPC's current health and position, items returned).
   `combat-log.block-login-while-npc-exists: true` blocks that instead.
+- Relog guard: if the NPC was attacked (directly or indirectly) and the owner reconnects
+  while it still stands, the owner re-enters combat for
+  `combat-log.npc.relog-guard-seconds` (default 60, never below the combat duration).
+  Logging out again inside the window spawns a fresh NPC with the current
+  inventory/health, so reconnecting cannot wash the fight. No guard if the NPC was
+  never attacked, already expired, or was killed (settlement death applies instead).
 - If the NPC was killed, the owner **dies** on the next login (keeping whatever the NPC did not drop).
 - Expiry runs on the global scheduler, so an unloaded chunk can no longer lock a player out.
 - If Citizens is unavailable or NPC creation fails, the plugin falls back to `KILL`.
@@ -71,6 +84,7 @@ Admin:
 - `/raidpvp tag <player> [seconds]`
 - `/raidpvp untag <player>`
 - `/raidpvp newbie <add|remove|check> <player> [minutes]`
+- `/raidpvp wall [player]` — WorldGuard safe-zone red-wall diagnostic; force-shows the wall for 15s
 
 ## Dependencies
 

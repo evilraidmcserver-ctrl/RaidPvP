@@ -17,6 +17,11 @@ combat:
   enabled: true
   duration-seconds: 15
   refresh-on-hit: true
+  # Indirect damage is attributed to the player behind it: tamed wolves -> owner,
+  # dispenser projectiles -> the player who placed the dispenser, placed lava -> placer.
+  indirect-attribution:
+    # Seconds placed lava (and its flow) stays attributed to its placer. 0 = off.
+    lava-seconds: 300
   actionbar:
     enabled: false
     message: "&4⚔ &c戰鬥中 &8· &f%time%s &8· &7%enemy%"
@@ -34,22 +39,23 @@ combat:
       - "r"
       - "tell"
     block-teleport: true
-    block-ender-pearl: true
+    block-ender-pearl: false # 戰鬥中可用終界珍珠(傳送也不擋)
     block-firework: true # 戰鬥中禁止使用煙火(鞘翅加速/弩射煙火)
-    block-chorus-fruit: true
+    block-chorus-fruit: false # 戰鬥中可用歌萊果(傳送也不擋)
     block-spectate: true
-    block-block-place: true
-    block-block-break: true
+    block-block-place: false
+    block-block-break: false
+    # 戰鬥中擋 WorldGuard pvp deny 安全區：邊界顯示紅玻璃牆(只給該玩家看)，進入時彈飛。需安裝 WorldGuard。
+    block-worldguard-safezone: true
     block-interact: false
     block-container-open: false
     blocked-interact-materials: []
     close-inventory-on-tag: true
     disable-fly: true
     disable-gamemode: true
-    disable-invisibility: true
+    disable-invisibility: false # 戰鬥中可用隱形
     prevent-totem: false
-    blocked-items:
-      - "ENDER_CHEST"
+    blocked-items: # 終界箱戰鬥中可用，不列入
       - "RESPAWN_ANCHOR"
   item-cooldowns:
     enabled: true
@@ -85,6 +91,10 @@ combat-log:
     drop-inventory: true
     drop-experience: true
     keep-chunk-loaded: false
+    # If the NPC was attacked and the owner reconnects while it still stands, the owner
+    # re-enters combat for this many seconds: logging out again inside the window spawns
+    # a fresh NPC instead of washing the fight. 0 = off. Never below combat duration.
+    relog-guard-seconds: 60
   # The broadcast text is "combat-log-broadcast" in messages.yml.
   broadcast: true
 

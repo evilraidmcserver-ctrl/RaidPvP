@@ -21,6 +21,25 @@ public interface CombatNpcService {
     /** Owner (UUID + name) of a combat NPC entity, or null if it is not one. */
     default java.util.Map.Entry<java.util.UUID, String> npcOwner(Entity entity) { return null; }
 
+    /**
+     * Records that a combat-logout NPC was attacked by a player (directly or
+     * indirectly). If the owner reconnects while that NPC still stands, they
+     * re-enter combat for the relog-guard window instead of washing the fight
+     * by logging straight back out.
+     */
+    default void noteNpcAttacked(Entity npcEntity, java.util.UUID attackerId, String attackerName) { }
+
+    /** Who attacked the owner's NPC before they reconnected; the guard opponent. */
+    record RelogGuard(java.util.UUID attackerId, String attackerName) { }
+
+    /**
+     * The relog guard captured by {@link #handleJoin(Player)} for this owner, or
+     * null when their NPC was never attacked (or already expired / was killed,
+     * which settle through the normal paths). Consumed once; call immediately
+     * after handleJoin, on the player's thread.
+     */
+    default RelogGuard consumeRelogGuard(java.util.UUID playerId) { return null; }
+
     /** Fallback death handling when Citizens does not fire a death event for the NPC. Idempotent. */
     default void handleNpcKilled(Entity entity, Entity killer) { }
 

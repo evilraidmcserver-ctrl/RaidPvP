@@ -328,46 +328,95 @@ public final class CombatManager {
     }
 
     private void tag(Player player, UUID opponentId, String opponentName, long durationNanos) {
-        player.getScheduler().run(plugin, task -> {
-            if (!player.isOnline() || player.isDead() || !config.combatEnabled()) return;
+        player.getScheduler().run(plugin, task ->
+                tagNow(player, opponentId, opponentName, durationNanos, null, null), null);
+    }
 
-            long now = System.nanoTime();
-            boolean[] created = {false};
-            combat.compute(player.getUniqueId(), (id, old) -> {
-                if (old == null) {
-                    created[0] = true;
-                    return new CombatState(
-                            opponentId,
-                            opponentName,
-                            now + durationNanos,
-                            durationNanos,
-                            player.getAllowFlight(),
-                            player.isFlying(),
-                            player.isInvisible(),
-                            player.getGameMode()
-                    );
-                }
+    /**
+     * Relog guard: the owner reconnected while their combat-logout NPC was under
+     * attack, so they are put back into combat synchronously (join thread) for
+     * the guard window. Logging out again inside the window is a combat logout
+     * and spawns a fresh NPC with their current inventory/health — reconnecting
+     * cannot wash the fight. Returns false when the guard is disabled, in which
+     * case the caller falls back to the normal join cleanup.
+     * Must run on the player's own thread (join event).
+     */
+    public boolean applyRelogGuard(Player player, UUID attackerId, String attackerName) {
+        long guardSeconds = config.relogGuardSeconds();
+        if (guardSeconds <= 0L || !config.combatEnabled()) return false;
+        if (player.isDead() || attackerId == null || attackerId.equals(player.getUniqueId())) return false;
+        // Never shorter than a normal tag: reconnecting must not shorten the fight.
+        long seconds = Math.max(guardSeconds, config.combatDurationNanos() / 1_000_000_000L);
+        String message = Text.replace(
+                config.message("npc-relog-guard",
+                        "&8[&4⚔&8] &c你的戰鬥登出 NPC 曾被攻擊，%time%s 內登出仍會產生 NPC。"),
+                "%time%", String.valueOf(seconds),
+                "%enemy%", attackerName == null ? "玩家" : attackerName);
+        // A pending flight/game-mode restore (from an earlier death) belongs to
+        // the pre-combat state this guard now owns; consume it here so its
+        // delayed restore cannot hand flight back mid-guard.
+        CombatState pending = pendingRestore.remove(player.getUniqueId());
+        tagNow(player, attackerId, attackerName, seconds * 1_000_000_000L, message, pending);
+        return isInCombat(player);
+    }
 
-                long expiry = config.refreshOnHit() ? now + durationNanos : old.expiresAtNanos();
+    /**
+     * Applies/refreshes a combat tag on the current thread. Callers must already
+     * be on the player's thread (join event, or the player-scheduler task above).
+     * Refreshing never shortens an existing longer tag (e.g. a 60s relog guard
+     * hit by a normal 15s tag keeps its remaining time).
+     */
+    private void tagNow(Player player, UUID opponentId, String opponentName, long durationNanos,
+                        String enterMessage, CombatState previousOverride) {
+        if (!player.isOnline() || player.isDead() || !config.combatEnabled()) return;
+
+        long now = System.nanoTime();
+        boolean[] created = {false};
+        combat.compute(player.getUniqueId(), (id, old) -> {
+            if (old == null || old.expiresAtNanos() <= now) {
+                created[0] = true;
+                // An expired-but-not-yet-cleaned state (or a consumed pending
+                // restore) still holds the real pre-combat flight/game mode.
+                CombatState previous = previousOverride != null ? previousOverride : old;
                 return new CombatState(
                         opponentId,
                         opponentName,
-                        expiry,
-                        old.durationNanos(),
-                        old.previousAllowFlight(),
-                        old.previousFlying(),
-                        old.previousInvisible(),
-                        old.previousGameMode()
+                        now + durationNanos,
+                        durationNanos,
+                        previous != null ? previous.previousAllowFlight() : player.getAllowFlight(),
+                        previous != null ? previous.previousFlying() : player.isFlying(),
+                        previous != null ? previous.previousInvisible() : player.isInvisible(),
+                        previous != null ? previous.previousGameMode() : player.getGameMode()
                 );
-            });
-
-            // Side effects happen outside of ConcurrentHashMap.compute().
-            if (created[0]) {
-                applyCombatStartNow(player);
-                sendNow(player, Text.replace(config.combatEnterMessage(), "%time%", String.valueOf(Math.max(1L, durationNanos / 1_000_000_000L))));
-                startCombatUiTask(player);
             }
-        }, null);
+
+            long expiry = config.refreshOnHit()
+                    ? Math.max(old.expiresAtNanos(), now + durationNanos)
+                    : old.expiresAtNanos();
+            return new CombatState(
+                    opponentId,
+                    opponentName,
+                    expiry,
+                    Math.max(old.durationNanos(), Math.max(0L, expiry - now)),
+                    old.previousAllowFlight(),
+                    old.previousFlying(),
+                    old.previousInvisible(),
+                    old.previousGameMode()
+            );
+        });
+
+        // Side effects happen outside of ConcurrentHashMap.compute().
+        if (created[0]) {
+            applyCombatStartNow(player);
+            sendNow(player, enterMessage != null ? enterMessage
+                    : Text.replace(config.combatEnterMessage(), "%time%",
+                            String.valueOf(Math.max(1L, durationNanos / 1_000_000_000L))));
+            startCombatUiTask(player);
+        } else if (enterMessage != null) {
+            // Already tagged (e.g. relog guard over a surviving tag): still tell
+            // the player why they cannot safely log out.
+            sendNow(player, enterMessage);
+        }
     }
 
     private void applyCombatStartNow(Player player) {

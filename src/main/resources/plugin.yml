@@ -3,11 +3,12 @@ version: ${version}
 main: me.tsukieru.raidpvp.RaidPvPPlugin
 api-version: '1.21.4'
 folia-supported: true
-author: Tsukieru
+author: tsukieru
 description: Production-ready combat manager for raiding PvP servers.
 softdepend:
   - Citizens
   - PlaceholderAPI
+  - WorldGuard
 commands:
   raidpvp:
     description: RaidPvP administration and status commands.
@@ -43,4 +44,7 @@ permissions:
     default: false
   raidpvp.bypass.build:
     description: Bypass combat block place/break restrictions.
+    default: false
+  raidpvp.bypass.safezone:
+    description: Bypass the WorldGuard safe-zone border while in combat.
     default: false

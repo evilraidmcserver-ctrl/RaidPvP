@@ -3,6 +3,7 @@ package me.tsukieru.raidpvp;
 import me.tsukieru.raidpvp.api.RaidPvPAPI;
 import me.tsukieru.raidpvp.api.RaidPvPAPIImpl;
 import me.tsukieru.raidpvp.combat.CombatManager;
+import me.tsukieru.raidpvp.combat.IndirectAttribution;
 import me.tsukieru.raidpvp.command.NewbieCommand;
 import me.tsukieru.raidpvp.command.PvPCommand;
 import me.tsukieru.raidpvp.command.PvPTagCommand;
@@ -11,6 +12,7 @@ import me.tsukieru.raidpvp.config.PluginConfig;
 import me.tsukieru.raidpvp.listener.BackBlockListener;
 import me.tsukieru.raidpvp.listener.CombatListener;
 import me.tsukieru.raidpvp.listener.PlayerListener;
+import me.tsukieru.raidpvp.listener.WorldGuardBorderListener;
 import me.tsukieru.raidpvp.npc.CombatNpcService;
 import me.tsukieru.raidpvp.placeholder.RaidPvPExpansion;
 import me.tsukieru.raidpvp.util.Text;
@@ -23,6 +25,7 @@ public final class RaidPvPPlugin extends JavaPlugin {
     private PluginConfig pluginConfig;
     private CombatManager combatManager;
     private CombatNpcService combatNpcService;
+    private WorldGuardBorderListener worldGuardBorder;
 
     @Override
     public void onEnable() {
@@ -32,9 +35,13 @@ public final class RaidPvPPlugin extends JavaPlugin {
         this.combatNpcService = CombatNpcService.create(this, pluginConfig);
         this.combatManager = new CombatManager(this, pluginConfig, combatNpcService);
 
-        getServer().getPluginManager().registerEvents(new CombatListener(this, combatManager, pluginConfig), this);
+        IndirectAttribution attribution = new IndirectAttribution(this, pluginConfig);
+        getServer().getPluginManager().registerEvents(attribution, this);
+        getServer().getPluginManager().registerEvents(new CombatListener(this, combatManager, pluginConfig, attribution), this);
         getServer().getPluginManager().registerEvents(new PlayerListener(this, combatManager, combatNpcService, pluginConfig), this);
-        getServer().getPluginManager().registerEvents(new BackBlockListener(this, pluginConfig, combatNpcService), this);
+        getServer().getPluginManager().registerEvents(new BackBlockListener(this, pluginConfig, combatNpcService, attribution), this);
+        this.worldGuardBorder = new WorldGuardBorderListener(this, combatManager, pluginConfig);
+        getServer().getPluginManager().registerEvents(worldGuardBorder, this);
 
         PluginCommand raidPvP = requireCommand("raidpvp");
         RaidPvPCommand raidPvPCommand = new RaidPvPCommand(this, combatManager, combatNpcService, pluginConfig);
@@ -81,6 +88,7 @@ public final class RaidPvPPlugin extends JavaPlugin {
     public void onDisable() {
         getServer().getServicesManager().unregisterAll(this);
         RaidPvPAPIImpl.setInstance(null);
+        if (worldGuardBorder != null) worldGuardBorder.shutdown();
         if (combatManager != null) combatManager.shutdown();
         if (combatNpcService != null) combatNpcService.shutdown();
     }

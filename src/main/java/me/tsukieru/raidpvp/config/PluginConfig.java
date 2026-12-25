@@ -148,6 +148,10 @@ public final class PluginConfig {
     public long pvpToggleCooldownNanos() { return Math.max(0L, config.getLong("settings.pvp-toggle.change-cooldown-seconds", 10L)) * 1_000_000_000L; }
 
     public boolean combatEnabled() { return config.getBoolean("combat.enabled", true); }
+    /** How long placed lava stays attributed to its placer; 0 disables lava attribution. */
+    public long lavaAttributionMillis() {
+        return Math.max(0L, config.getLong("combat.indirect-attribution.lava-seconds", 300L)) * 1_000L;
+    }
     public boolean refreshOnHit() { return config.getBoolean("combat.refresh-on-hit", true); }
     public long combatDurationNanos() { return Math.max(1L, config.getLong("combat.duration-seconds", 15L)) * 1_000_000_000L; }
     public boolean actionbarEnabled() { return config.getBoolean("combat.actionbar.enabled", true); }
@@ -179,19 +183,20 @@ public final class PluginConfig {
         return commands;
     }
     public boolean blockTeleport() { return config.getBoolean("combat.restrictions.block-teleport", true); }
-    public boolean blockEnderPearl() { return config.getBoolean("combat.restrictions.block-ender-pearl", true); }
+    public boolean blockEnderPearl() { return config.getBoolean("combat.restrictions.block-ender-pearl", false); }
     public boolean blockFirework() { return config.getBoolean("combat.restrictions.block-firework", true); }
-    public boolean blockChorusFruit() { return config.getBoolean("combat.restrictions.block-chorus-fruit", true); }
+    public boolean blockChorusFruit() { return config.getBoolean("combat.restrictions.block-chorus-fruit", false); }
     public boolean blockSpectate() { return config.getBoolean("combat.restrictions.block-spectate", true); }
-    public boolean blockPlace() { return config.getBoolean("combat.restrictions.block-block-place", true); }
-    public boolean blockBreak() { return config.getBoolean("combat.restrictions.block-block-break", true); }
+    public boolean blockPlace() { return config.getBoolean("combat.restrictions.block-block-place", false); }
+    public boolean blockBreak() { return config.getBoolean("combat.restrictions.block-block-break", false); }
+    public boolean blockWorldGuardSafezone() { return config.getBoolean("combat.restrictions.block-worldguard-safezone", true); }
     public boolean blockInteract() { return config.getBoolean("combat.restrictions.block-interact", false); }
     public boolean blockContainerOpen() { return config.getBoolean("combat.restrictions.block-container-open", false); }
     public Set<Material> blockedInteractMaterials() { return cachedBlockedInteractMaterials; }
     public boolean closeInventoryOnTag() { return config.getBoolean("combat.restrictions.close-inventory-on-tag", true); }
     public boolean disableFly() { return config.getBoolean("combat.restrictions.disable-fly", true); }
     public boolean disableGamemode() { return config.getBoolean("combat.restrictions.disable-gamemode", true); }
-    public boolean disableInvisibility() { return config.getBoolean("combat.restrictions.disable-invisibility", true); }
+    public boolean disableInvisibility() { return config.getBoolean("combat.restrictions.disable-invisibility", false); }
     public boolean preventTotem() { return config.getBoolean("combat.restrictions.prevent-totem", false); }
     public Set<Material> blockedItems() { return cachedBlockedItems; }
 
@@ -236,6 +241,14 @@ public final class PluginConfig {
     public boolean npcDropInventory() { return config.getBoolean("combat-log.npc.drop-inventory", true); }
     public boolean npcDropExperience() { return config.getBoolean("combat-log.npc.drop-experience", true); }
     public boolean npcKeepChunkLoaded() { return config.getBoolean("combat-log.npc.keep-chunk-loaded", false); }
+    /**
+     * After reconnecting while their combat-logout NPC was under attack, the owner stays in
+     * combat this long, so logging straight back out spawns a fresh NPC instead of washing
+     * the fight. 0 disables the guard. Never shorter than the normal combat duration.
+     */
+    public long relogGuardSeconds() {
+        return Math.max(0L, config.getLong("combat-log.npc.relog-guard-seconds", 60L));
+    }
 
     public boolean newbieEnabled() { return config.getBoolean("newbie.enabled", true); }
     public long newbieDurationNanos() { return Math.max(1L, config.getLong("newbie.duration-minutes", 30L)) * 60_000_000_000L; }

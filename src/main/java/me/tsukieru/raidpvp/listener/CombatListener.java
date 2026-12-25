@@ -2,6 +2,8 @@ package me.tsukieru.raidpvp.listener;
 
 import me.tsukieru.raidpvp.RaidPvPPlugin;
 import me.tsukieru.raidpvp.combat.CombatManager;
+import me.tsukieru.raidpvp.combat.IndirectAttribution;
+import me.tsukieru.raidpvp.combat.IndirectAttribution.Attacker;
 import me.tsukieru.raidpvp.config.PluginConfig;
 import me.tsukieru.raidpvp.npc.CombatNpcService;
 import me.tsukieru.raidpvp.util.Text;
@@ -14,9 +16,7 @@ import org.bukkit.entity.EnderPearl;
 import org.bukkit.entity.FishHook;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
-import org.bukkit.entity.Projectile;
 import org.bukkit.entity.Snowball;
-import org.bukkit.entity.TNTPrimed;
 import org.bukkit.entity.ThrownPotion;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
@@ -82,11 +82,18 @@ public final class CombatListener implements Listener {
     private final CombatManager combat;
     private final PluginConfig config;
     private final CombatNpcService npcService;
+    private final IndirectAttribution attribution;
+    /** Throttles the teleport-blocked message so repeated teleport attempts
+     *  (e.g. another plugin retrying) cannot spam the player. */
+    private final java.util.Map<java.util.UUID, Long> lastTeleportMessageAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
-    public CombatListener(RaidPvPPlugin plugin, CombatManager combat, PluginConfig config) {
+    public CombatListener(RaidPvPPlugin plugin, CombatManager combat, PluginConfig config,
+                          IndirectAttribution attribution) {
         this.combat = combat;
         this.config = config;
         this.npcService = plugin.getCombatNpcService();
+        this.attribution = attribution;
     }
 
     // ------------------------------------------------------------------ damage
@@ -109,27 +116,69 @@ public final class CombatListener implements Listener {
                 && combat.isNewbie(victim.getUniqueId())
                 && !victim.hasPermission("raidpvp.bypass.newbie")) {
             event.setCancelled(true);
+            return;
+        }
+        // Tracked lava (and the burning it causes) is PvP by its placer: same
+        // PvP-off / newbie rules and combat tagging as a direct hit, including
+        // against a combat-logout NPC. Natural/untracked lava stays environmental.
+        EntityDamageEvent.DamageCause cause = event.getCause();
+        if (cause == EntityDamageEvent.DamageCause.LAVA
+                || cause == EntityDamageEvent.DamageCause.FIRE
+                || cause == EntityDamageEvent.DamageCause.FIRE_TICK) {
+            Attacker attacker = attribution.lavaAttacker(victim);
+            if (attacker == null || attacker.id().equals(victim.getUniqueId())) return;
+            if (attacker.online() != null && npcService.isCombatNpc(attacker.online())) return;
+            // Remember the burn even when the damage is denied below, so the
+            // following fire ticks are judged by the same attribution.
+            attribution.noteBurning(victim, attacker);
+            if (npcService.isCombatNpc(victim)) {
+                // The owner's own lava is environmental for their NPC, exactly as
+                // it would be for the owner standing in it: no immunity shield.
+                java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(victim);
+                if (owner != null && owner.getKey().equals(attacker.id())) return;
+                Verdict verdict = evaluateAgainstNpc(attacker, victim, true);
+                if (verdict == Verdict.DENY) {
+                    event.setCancelled(true);
+                } else if (verdict == Verdict.ALLOW) {
+                    tagAttackerAgainstNpc(attacker, victim);
+                    npcService.noteNpcAttacked(victim, attacker.id(), attacker.name());
+                }
+                return;
+            }
+            Verdict verdict = evaluate(attacker, victim, true);
+            if (verdict == Verdict.DENY) {
+                event.setCancelled(true);
+            } else if (verdict == Verdict.ALLOW) {
+                tagBoth(attacker, victim);
+            }
         }
     }
 
     /**
      * Single place that decides whether {@code attacker} may hurt {@code victim}:
      * disabled worlds and bypass permissions are ignored, /pvp off and newbie protection deny.
+     * The attacker may be an offline indirect attacker (wolf owner, dispenser/lava
+     * placer): their PvP toggle and bypass permission cannot be read offline, so
+     * they count as PvP-enabled and non-bypass; newbie state is tracked by UUID
+     * and still applies.
      */
-    private Verdict evaluate(Player attacker, Player victim, boolean notify) {
-        if (attacker == null || victim == null || attacker.equals(victim)) return Verdict.IGNORE;
-        if (!config.isPvPWorld(attacker.getWorld()) || !config.isPvPWorld(victim.getWorld())) return Verdict.IGNORE;
-        if (attacker.hasPermission("raidpvp.bypass.combat") || victim.hasPermission("raidpvp.bypass.combat")) return Verdict.IGNORE;
+    private Verdict evaluate(Attacker attacker, Player victim, boolean notify) {
+        if (attacker == null || victim == null || attacker.id().equals(victim.getUniqueId())) return Verdict.IGNORE;
+        if (!config.isPvPWorld(victim.getWorld())) return Verdict.IGNORE;
+        Player online = attacker.online();
+        if (online != null && !onlineInPvPWorld(online)) return Verdict.IGNORE;
+        if ((online != null && onlineHasBypass(online))
+                || victim.hasPermission("raidpvp.bypass.combat")) return Verdict.IGNORE;
 
-        if (!combat.getPvpEnabled(attacker) || !combat.getPvpEnabled(victim)) return Verdict.DENY;
+        if ((online != null && !onlinePvpEnabled(online)) || !combat.getPvpEnabled(victim)) return Verdict.DENY;
 
-        boolean attackerNewbie = config.newbieProtectFromPvp() && combat.isNewbie(attacker.getUniqueId());
+        boolean attackerNewbie = config.newbieProtectFromPvp() && combat.isNewbie(attacker.id());
         boolean victimNewbie = config.newbieProtectFromPvp() && combat.isNewbie(victim.getUniqueId());
         if (attackerNewbie || victimNewbie) {
-            if (notify) {
-                if (attackerNewbie) combat.send(attacker, config.newbieProtectedMessage());
+            if (notify && online != null) {
+                if (attackerNewbie) combat.send(online, config.newbieProtectedMessage());
                 if (victimNewbie) {
-                    combat.send(attacker, Text.replace(
+                    combat.send(online, Text.replace(
                             config.message("on-attack-newbie", "&e%player% &f目前有新手保護。"),
                             "%player%", victim.getName()));
                 }
@@ -148,24 +197,68 @@ public final class CombatListener implements Listener {
      * DENY = cancel the damage, IGNORE = let it through untagged (disabled world / bypass),
      * ALLOW = damage plus combat tag against the owner.
      */
-    private Verdict evaluateAgainstNpc(Player attacker, Player npcVictim, boolean notify) {
+    private Verdict evaluateAgainstNpc(Attacker attacker, Player npcVictim, boolean notify) {
         if (npcService.isTombstonedNpc(npcVictim)) return Verdict.DENY;
         java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(npcVictim);
-        if (owner != null && owner.getKey().equals(attacker.getUniqueId())) return Verdict.DENY;
-        if (!config.isPvPWorld(attacker.getWorld()) || !config.isPvPWorld(npcVictim.getWorld())) return Verdict.IGNORE;
-        if (attacker.hasPermission("raidpvp.bypass.combat")) return Verdict.IGNORE;
-        if (!combat.getPvpEnabled(attacker)) {
+        if (owner != null && owner.getKey().equals(attacker.id())) return Verdict.DENY;
+        if (!config.isPvPWorld(npcVictim.getWorld())) return Verdict.IGNORE;
+        Player online = attacker.online();
+        if (online != null && !onlineInPvPWorld(online)) return Verdict.IGNORE;
+        if (online != null && onlineHasBypass(online)) return Verdict.IGNORE;
+        if (online != null && !onlinePvpEnabled(online)) {
             if (notify) {
-                combat.send(attacker, config.message("pvp-off-attack",
+                combat.send(online, config.message("pvp-off-attack",
                         "&8[&7⚔&8] &e你的 PvP 已關閉，無法攻擊戰鬥登出 NPC。"));
             }
             return Verdict.DENY;
         }
-        if (config.newbieProtectFromPvp() && combat.isNewbie(attacker.getUniqueId())) {
-            if (notify) combat.send(attacker, config.newbieProtectedMessage());
+        if (config.newbieProtectFromPvp() && combat.isNewbie(attacker.id())) {
+            if (notify && online != null) combat.send(online, config.newbieProtectedMessage());
             return Verdict.DENY;
         }
         return Verdict.ALLOW;
+    }
+
+    // An indirect attacker may be online in a different Folia region than the
+    // victim; reading their world/permission/PDC from here must never break the
+    // damage event. On any failure they count as PvP-world, non-bypass, PvP-on.
+    private boolean onlineInPvPWorld(Player online) {
+        try {
+            return config.isPvPWorld(online.getWorld());
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private boolean onlineHasBypass(Player online) {
+        try {
+            return online.hasPermission("raidpvp.bypass.combat");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean onlinePvpEnabled(Player online) {
+        try {
+            return combat.getPvpEnabled(online);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    /** Tags victim against the (possibly offline) attacker, and the attacker too when online. */
+    private void tagBoth(Attacker attacker, Player victim) {
+        if (attacker.online() != null && !npcService.isCombatNpc(attacker.online())) {
+            combat.tag(attacker.online(), victim);
+        }
+        combat.tagAgainst(victim, attacker.id(), attacker.name());
+    }
+
+    /** Tags an online attacker against a combat-logout NPC's offline owner. */
+    private void tagAttackerAgainstNpc(Attacker attacker, Player npcVictim) {
+        if (attacker.online() == null || npcService.isCombatNpc(attacker.online())) return;
+        java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(npcVictim);
+        if (owner != null) combat.tagAgainst(attacker.online(), owner.getKey(), owner.getValue());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -177,15 +270,23 @@ public final class CombatListener implements Listener {
         }
         if (npcService.isCombatNpc(event.getDamager())) return;
 
-        Player attacker = resolveAttacker(event.getDamager());
-        if (attacker == null && event.getDamageSource().getCausingEntity() instanceof Player causing) {
-            attacker = causing; // end crystals, TNT cannons and other indirect sources
+        // Direct hits, projectile shooters, tamed animals (wolf -> owner),
+        // dispenser projectiles (-> placer) and TNT sources all resolve to the
+        // player behind the damage, online or not.
+        Attacker attacker = attribution.resolveDamager(event.getDamager());
+        if (attacker == null) {
+            // End crystals, TNT cannons and other indirect sources.
+            attacker = attribution.resolveDamager(event.getDamageSource().getCausingEntity());
         }
-        if (attacker != null && npcService.isTombstonedNpc(attacker)) {
+        if (attacker == null) {
+            attacker = attribution.resolveDamager(event.getDamageSource().getDirectEntity());
+        }
+        if (attacker != null && attacker.online() != null
+                && npcService.isTombstonedNpc(attacker.online())) {
             event.setCancelled(true);
             return;
         }
-        if (attacker == null || npcService.isCombatNpc(attacker)) {
+        if (attacker == null || (attacker.online() != null && npcService.isCombatNpc(attacker.online()))) {
             // No player attacker: environmental/indirect damage to a tombstone is still blocked
             // (onDamage covers the generic case; this keeps the by-entity path explicit).
             if (npcService.isTombstonedNpc(victim)) event.setCancelled(true);
@@ -201,8 +302,12 @@ public final class CombatListener implements Listener {
                 return;
             }
             if (verdict == Verdict.ALLOW && !isHarmlessProjectile(event.getDamager())) {
-                java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(victim);
-                if (owner != null) combat.tagAgainst(attacker, owner.getKey(), owner.getValue());
+                tagAttackerAgainstNpc(attacker, victim);
+                // Remember the attack: if the owner reconnects while the NPC
+                // stands, they re-enter combat (relog guard) instead of washing it.
+                if (event.getDamage() > 0.0D) {
+                    npcService.noteNpcAttacked(victim, attacker.id(), attacker.name());
+                }
             }
             return;
         }
@@ -213,16 +318,22 @@ public final class CombatListener implements Listener {
             return;
         }
         if (verdict == Verdict.ALLOW && !isHarmlessProjectile(event.getDamager())) {
-            combat.tag(attacker, victim);
-            combat.tag(victim, attacker);
+            tagBoth(attacker, victim);
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPotionSplash(PotionSplashEvent event) {
         ThrownPotion potion = event.getPotion();
-        if (!(potion.getShooter() instanceof Player thrower)) return;
-        if (npcService.isCombatNpc(thrower)) {
+        // Player-thrown and dispenser-thrown (-> placer) potions alike.
+        Attacker thrower = attribution.resolveSource(potion.getShooter(), potion);
+        if (thrower == null) {
+            for (LivingEntity affected : new ArrayList<>(event.getAffectedEntities())) {
+                if (npcService.isTombstonedNpc(affected)) event.setIntensity(affected, 0.0D);
+            }
+            return;
+        }
+        if (thrower.online() != null && npcService.isCombatNpc(thrower.online())) {
             for (LivingEntity affected : new ArrayList<>(event.getAffectedEntities())) {
                 event.setIntensity(affected, 0.0D);
             }
@@ -245,8 +356,8 @@ public final class CombatListener implements Listener {
                 if (npcVerdict == Verdict.DENY) {
                     event.setIntensity(victim, 0.0D);
                 } else if (npcVerdict == Verdict.ALLOW) {
-                    java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(victim);
-                    if (owner != null) combat.tagAgainst(thrower, owner.getKey(), owner.getValue());
+                    tagAttackerAgainstNpc(thrower, victim);
+                    npcService.noteNpcAttacked(victim, thrower.id(), thrower.name());
                 }
                 continue;
             }
@@ -254,8 +365,7 @@ public final class CombatListener implements Listener {
             if (verdict == Verdict.DENY) {
                 event.setIntensity(victim, 0.0D);
             } else if (verdict == Verdict.ALLOW) {
-                combat.tag(thrower, victim);
-                combat.tag(victim, thrower);
+                tagBoth(thrower, victim);
             }
         }
     }
@@ -263,11 +373,12 @@ public final class CombatListener implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onCloudApply(AreaEffectCloudApplyEvent event) {
         AreaEffectCloud cloud = event.getEntity();
-        if (!(cloud.getSource() instanceof Player thrower)) {
+        Attacker thrower = attribution.resolveSource(cloud.getSource(), cloud);
+        if (thrower == null) {
             event.getAffectedEntities().removeIf(affected -> npcService.isTombstonedNpc(affected));
             return;
         }
-        if (npcService.isCombatNpc(thrower)) {
+        if (thrower.online() != null && npcService.isCombatNpc(thrower.online())) {
             event.getAffectedEntities().clear();
             return;
         }
@@ -287,8 +398,8 @@ public final class CombatListener implements Listener {
                 if (npcVerdict == Verdict.DENY) {
                     event.getAffectedEntities().remove(victim);
                 } else if (npcVerdict == Verdict.ALLOW) {
-                    java.util.Map.Entry<java.util.UUID, String> owner = npcService.npcOwner(victim);
-                    if (owner != null) combat.tagAgainst(thrower, owner.getKey(), owner.getValue());
+                    tagAttackerAgainstNpc(thrower, victim);
+                    npcService.noteNpcAttacked(victim, thrower.id(), thrower.name());
                 }
                 continue;
             }
@@ -296,8 +407,7 @@ public final class CombatListener implements Listener {
             if (verdict == Verdict.DENY) {
                 event.getAffectedEntities().remove(victim);
             } else if (verdict == Verdict.ALLOW) {
-                combat.tag(thrower, victim);
-                combat.tag(victim, thrower);
+                tagBoth(thrower, victim);
             }
         }
     }
@@ -352,11 +462,32 @@ public final class CombatListener implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onTeleport(PlayerTeleportEvent event) {
         Player player = event.getPlayer();
+        // Our own safe-zone eject teleport must go through; blocking it left
+        // the player inside and spammed "戰鬥中禁止傳送" on every retry.
+        if (WorldGuardBorderListener.isEjecting(player.getUniqueId())) return;
         if (!combat.isInCombat(player) || player.hasPermission("raidpvp.bypass.teleport")) return;
         if (!config.blockTeleport()) return;
+        // Pearl / chorus teleports follow their own switches: allowing the item
+        // must also allow the teleport it causes, or it would be useless.
+        if (event.getCause() == PlayerTeleportEvent.TeleportCause.ENDER_PEARL && !config.blockEnderPearl()) return;
+        if (event.getCause() == PlayerTeleportEvent.TeleportCause.CHORUS_FRUIT && !config.blockChorusFruit()) return;
         if (!BLOCKED_TELEPORT_CAUSES.contains(event.getCause())) return;
+        // Short same-world PLUGIN teleports are corrections, not escapes:
+        // anti-cheat setbacks, fake-wall rubber-banding, NPC pinning and
+        // our own eject all look like this. Blocking them looped the
+        // "戰鬥中禁止傳送" message. Real escapes (spawn/home) go far
+        // or change world and are still blocked below.
+        if (event.getCause() == PlayerTeleportEvent.TeleportCause.PLUGIN
+                && event.getFrom().getWorld() != null
+                && event.getFrom().getWorld().equals(event.getTo().getWorld())
+                && event.getFrom().distanceSquared(event.getTo()) <= 256) return;
         event.setCancelled(true);
-        combat.send(player, config.message("teleport-blocked", "&c戰鬥中禁止傳送。"));
+        long now = System.currentTimeMillis();
+        Long last = lastTeleportMessageAt.get(player.getUniqueId());
+        if (last == null || now - last >= 1_000L) {
+            lastTeleportMessageAt.put(player.getUniqueId(), now);
+            combat.send(player, config.message("teleport-blocked", "&c戰鬥中禁止傳送。"));
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -553,13 +684,6 @@ public final class CombatListener implements Listener {
             if (HARMFUL_EFFECTS.contains(effect.getType())) return true;
         }
         return false;
-    }
-
-    private Player resolveAttacker(org.bukkit.entity.Entity entity) {
-        if (entity instanceof Player player) return player;
-        if (entity instanceof Projectile projectile && projectile.getShooter() instanceof Player player) return player;
-        if (entity instanceof TNTPrimed tnt && tnt.getSource() instanceof Player player) return player;
-        return null;
     }
 
     private boolean isHarmlessProjectile(org.bukkit.entity.Entity entity) {

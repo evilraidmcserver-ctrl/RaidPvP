@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "me.tsukieru"
-version = "1.0.11"
+version = "1.0.22"
 
 repositories {
     maven("https://repo.papermc.io/repository/maven-public/")

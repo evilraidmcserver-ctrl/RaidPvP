@@ -107,6 +107,17 @@ public final class CitizensCombatNpcService implements CombatNpcService {
     private final Set<UUID> killedKeep = ConcurrentHashMap.newKeySet();
     /** The one in-flight login-settlement attempt per owner, if any. */
     private final Map<UUID, Settlement> settlements = new ConcurrentHashMap<>();
+    /**
+     * Last player attack on each owner's active NPC, keyed by owner and bound to
+     * that NPC's spawn token. If the owner reconnects while the NPC still stands,
+     * this becomes a relog guard: they re-enter combat, so logging straight back
+     * out spawns a fresh NPC instead of washing the fight. Cleared when the NPC
+     * expires, is killed, or a new NPC replaces it. In-memory only: a restart
+     * settles the NPC through pending.yml as before, without a guard.
+     */
+    private final Map<UUID, NpcAttack> npcAttacks = new ConcurrentHashMap<>();
+    /** Relog guards captured during handleJoin, consumed immediately by the join listener. */
+    private final Map<UUID, PendingRelogGuard> pendingRelogGuards = new ConcurrentHashMap<>();
 
     public CitizensCombatNpcService(Plugin plugin, PluginConfig config) {
         this.plugin = plugin;
@@ -223,6 +234,31 @@ public final class CitizensCombatNpcService implements CombatNpcService {
         if (tombstone != null) return Map.entry(tombstone.owner, tombstone.ownerName);
         UUID stampedOwner = ownerOf(entity);
         return stampedOwner == null ? null : Map.entry(stampedOwner, entity.getName());
+    }
+
+    @Override
+    public void noteNpcAttacked(Entity npcEntity, UUID attackerId, String attackerName) {
+        if (attackerId == null) return;
+        ActiveNpc npc = activeNpcOf(npcEntity);
+        if (npc == null || attackerId.equals(npc.owner())) return;
+        npcAttacks.put(npc.owner(), new NpcAttack(npc.token(), attackerId,
+                attackerName == null || attackerName.isBlank() ? "玩家" : attackerName,
+                System.currentTimeMillis()));
+    }
+
+    @Override
+    public RelogGuard consumeRelogGuard(UUID playerId) {
+        PendingRelogGuard pending = pendingRelogGuards.remove(playerId);
+        if (pending == null || System.currentTimeMillis() > pending.expiresAtMillis()) return null;
+        return pending.guard();
+    }
+
+    /** Drops the attack record for an NPC that is gone (expired/killed/replaced), token-checked. */
+    private void clearNpcAttack(UUID owner, UUID token) {
+        NpcAttack attack = npcAttacks.get(owner);
+        if (attack != null && (token == null || attack.token().equals(token))) {
+            npcAttacks.remove(owner, attack);
+        }
     }
 
     @Override
@@ -402,6 +438,10 @@ public final class CitizensCombatNpcService implements CombatNpcService {
             if (!player.isDead()) player.setHealth(0.0D);
             return;
         }
+        // The fresh NPC below starts unattacked: an earlier NPC's attack record
+        // (and any unconsumed relog guard) must not carry over to it.
+        npcAttacks.remove(owner);
+        pendingRelogGuards.remove(owner);
         // Leftovers of an earlier NPC (pending) are merged back into the player before the snapshot,
         // but only now that any old NPC has been stripped/destroyed or tombstoned.
         restorePending(player, false);
@@ -842,7 +882,10 @@ public final class CitizensCombatNpcService implements CombatNpcService {
             processKilled(npc, npc.spawnLocation(), null, null, null, false);
             return;
         }
-        // The NPC survived: reconcile pending from what the NPC actually still holds (durability,
+        // The NPC survived its full despawn window: the owner waited it out
+        // offline, so no relog guard applies when they eventually return.
+        clearNpcAttack(owner, token);
+        // Reconcile pending from what the NPC actually still holds (durability,
         // consumed items), then strip + synchronously destroy and confirm before the owner can
         // ever be handed the items back on join.
         LiveState live = captureLive(npc);
@@ -1096,6 +1139,8 @@ public final class CitizensCombatNpcService implements CombatNpcService {
     private void processKilled(ActiveNpc npc, Location location, Entity killer, EntityDeathEvent event,
                                Entity entity, boolean notifyNow) {
         UUID owner = npc.owner();
+        // Killed NPCs settle through the login death, not a relog guard.
+        clearNpcAttack(owner, npc.token());
         killed.add(owner);
         plugin.getLogger().info("[NPC-DEBUG] npc death owner=" + npc.ownerName()
                 + " (" + owner + ") killer=" + (killer == null ? "null" : killer.getName())
@@ -1236,6 +1281,24 @@ public final class CitizensCombatNpcService implements CombatNpcService {
         // The owner is back while the NPC still stands: they simply take its place.
         ActiveNpc npc = active.remove(id);
         LiveState live = null;
+        if (npc != null && !isNpcDead(npc)) {
+            // Relog guard: if this NPC was attacked, reconnecting must not wash
+            // the fight. The join listener consumes this and puts the owner back
+            // into combat synchronously, so an immediate re-logout spawns a
+            // fresh NPC with their current inventory/health. A killed NPC takes
+            // the settlement-death path below instead (no guard), and an expired
+            // NPC was already cleared by expire().
+            NpcAttack attack = npcAttacks.remove(id);
+            if (attack != null && attack.token().equals(npc.token())) {
+                pendingRelogGuards.put(id, new PendingRelogGuard(
+                        new RelogGuard(attack.attackerId(), attack.attackerName()),
+                        System.currentTimeMillis() + 30_000L));
+                plugin.getLogger().info("[NPC-DEBUG] relog guard armed owner=" + player.getName()
+                        + " attacker=" + attack.attackerName());
+            }
+        } else {
+            npcAttacks.remove(id);
+        }
         if (npc != null && isNpcDead(npc)) {
             // NPC was killed but its death was never processed: do not restore
             // the owner at the NPC position; treat as killed (dies on login).
@@ -1759,6 +1822,8 @@ public final class CitizensCombatNpcService implements CombatNpcService {
         }
         pinTasks.clear();
         ticketRefs.clear();
+        npcAttacks.clear();
+        pendingRelogGuards.clear();
         savePending();
     }
 
@@ -1770,6 +1835,12 @@ public final class CitizensCombatNpcService implements CombatNpcService {
     }
 
     private record SpawnedNpc(NPC npc, Entity entity, Player playerEntity, String nameUsed) { }
+
+    /** Last player attack on an active NPC, bound to that NPC's spawn token. */
+    private record NpcAttack(UUID token, UUID attackerId, String attackerName, long atMillis) { }
+
+    /** A relog guard captured at join, waiting for the join listener to consume it. */
+    private record PendingRelogGuard(RelogGuard guard, long expiresAtMillis) { }
 
     private record LiveState(double health, double absorption, Location location, ItemStack[] contents) { }
 
